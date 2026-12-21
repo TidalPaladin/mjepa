@@ -23,7 +23,7 @@ dependencies = [
     "pyarrow==26.0.1",
     "safetensors==0.8.0",
     "tqdm==4.70.1",
-    "vit @ git+https://github.com/TidalPaladin/vit.git@9dd60e82df7e179f741fe79694dadfff6521735c",
+    "vit @ git+https://github.com/TidalPaladin/vit.git@19ea81b43377ab3937b4e8bf376dad3ce278eb9e",
     "wandb==0.31.0",
 ]
 readme = "README.md"
