@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -1802,3 +1804,37 @@ class TestMJEPAEndToEnd:
         # Check that loss is finite
         assert torch.isfinite(loss)
         assert loss.item() > 0
+
+
+@pytest.mark.parametrize("mode", PREDICTOR_ATTENTION_MODES)
+def test_compass_training(mode, dummy_batch):
+    config = replace(_make_test_vit_config(), rope_variant="compass")
+    student = config.instantiate()
+    predictor = CrossAttentionPredictor(student, depth=3, attention_mode=mode)
+    model = MJEPA(
+        _make_jepa_config(predictor_attention_mode=mode, predictor_depth=3),
+        student,
+        predictor,
+        autocast_dtype=torch.float32,
+    )
+    assert predictor.rope is not None and student.rope is not None and model.teacher.rope is not None
+    assert predictor.rope is not student.rope
+    assert predictor.rope.radius.shape == (3, 4, 8)
+    for name, param in model.named_parameters():
+        if "attention.out_proj.weight" in name and param.requires_grad:
+            torch.nn.init.normal_(param, std=0.02)
+    optimizer = torch.optim.AdamW(model.parameters())
+    output = model(dummy_batch, 2, 0)
+    output.pred.square().mean().backward()
+    for rope in (predictor.rope, student.rope):
+        for param in rope.parameters():
+            assert param.grad is not None and param.grad.abs().sum((1, 2)).gt(0).all()
+    assert all(param.grad is None for param in model.teacher.parameters())
+    before = model.teacher.rope.azimuth.clone()
+    optimizer.step()
+    model.update_teacher(0, 100)
+    assert not torch.equal(before, model.teacher.rope.azimuth)
+    model.load_state_dict(model.state_dict())
+    _, k = predictor.prepare_rope((8, 8), output.context_mask, output.target_mask, context_length=33, layer=2)
+    assert k is not None and k.shape == (2, 2, 4, 33, 16)
+    assert k[0, ..., -1, :].eq(0).all() and k[1, ..., -1, :].eq(1).all()

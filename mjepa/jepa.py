@@ -11,6 +11,7 @@ import yaml
 from torch import Tensor
 from vit import ViT
 from vit.pos_enc import LearnablePosition
+from vit.rope import RopePositionEmbedding
 from vit.tokens import apply_mask, generate_non_overlapping_mask
 from vit.transformer import CrossAttentionTransformer
 
@@ -440,6 +441,26 @@ class CrossAttentionPredictor(nn.Module):
         spatial_size = backbone.stem.tokenized_size(backbone.config.img_size)
         self.pos_enc_target = LearnablePosition(backbone.config.hidden_size, spatial_size, **factory_kwargs)
         self.rope = backbone.rope
+        if self.rope is not None and self.rope.variant == "compass":
+            config = backbone.config
+            mixer_depth = (
+                BLIND_TOKEN_MIXER_DEPTH
+                if cls_prediction_mode == PACKED_ADALN_HARD_BLIND_MIXER_CLS_PREDICTION_MODE
+                else 0
+            )
+            self.rope = RopePositionEmbedding(
+                config.hidden_size,
+                num_heads=config.num_attention_heads,
+                variant="compass",
+                depth=depth + mixer_depth,
+                compass_dft=config.rope_compass_dft,
+                base=config.rope_base,
+                normalize_coords=config.rope_normalize_coords,
+                shift_coords=config.rope_shift_coords,
+                jitter_coords=config.rope_jitter_coords,
+                rescale_coords=config.rope_rescale_coords,
+                **factory_kwargs,
+            )
 
         # Predictor blocks and output projection
         self.blocks = nn.ModuleList(
@@ -689,6 +710,12 @@ class CrossAttentionPredictor(nn.Module):
             return combined, CrossAttentionPredictor._append_identity_rope(rope_q, context.shape[1]), query_length
         return combined, torch.cat([rope_q, rope_k], dim=3), query_length
 
+    def _rotation(self, source: Tensor | None, layer: int) -> Tensor | None:
+        """Project selected Compass coordinates only when the layer needs them."""
+        if source is not None and self.rope is not None and self.rope.variant == "compass":
+            return self.rope.project(source, layer)
+        return source
+
     def _forward_encoder_blocks(
         self,
         query: Tensor,
@@ -696,6 +723,17 @@ class CrossAttentionPredictor(nn.Module):
         rope_q: Tensor | None,
         rope_k: Tensor | None,
     ) -> Tensor:
+        if self.rope is not None and self.rope.variant == "compass":
+            if rope_q is None:
+                raise ValueError("Compass requires target coordinates")
+            # Zero coordinates give identity rotations for unpositioned context.
+            coords = (
+                F.pad(rope_q, (0, 0, 0, context.shape[1])) if rope_k is None else torch.cat([rope_q, rope_k], dim=1)
+            )
+            combined = torch.cat([query, context], dim=1)
+            for i, block in enumerate(self.blocks):
+                combined = cast(Any, block)(combined, rope=self.rope.project(coords, i))
+            return combined[:, : query.shape[1]]
         combined, combined_rope, query_length = self._prepare_encoder_inputs(query, context, rope_q, rope_k)
         for block in self.blocks:
             combined = cast(Any, block)(combined, rope=combined_rope)
@@ -712,7 +750,9 @@ class CrossAttentionPredictor(nn.Module):
     ) -> Tensor:
         if context_attention_mask is not None and self.attention_mode != CROSS_ATTENTION_PREDICTOR_MODE:
             raise ValueError("context attention masks require attention_mode='cross_attention'")
-        for block in self.blocks:
+        source_q, source_k = rope_q, rope_k
+        for i, block in enumerate(self.blocks):
+            rope_q, rope_k = self._rotation(source_q, i), self._rotation(source_k, i)
             if self.cls_prediction_mode in ADALN_CLS_PREDICTION_MODES:
                 query = cast(Any, block)(
                     query,
@@ -751,8 +791,8 @@ class CrossAttentionPredictor(nn.Module):
             visual_query = typed_block(
                 visual_query,
                 context,
-                rope_q=rope_q,
-                rope_k=rope_k,
+                rope_q=self._rotation(rope_q, block_index),
+                rope_k=self._rotation(rope_k, block_index),
                 conditioning=null_conditioning,
             )
             blind_query = blind_query + typed_block.layer_scale_mlp(
@@ -762,8 +802,8 @@ class CrossAttentionPredictor(nn.Module):
                 blind_query = blind_query + self.blind_route_adapters[block_index](blind_query)
 
         if self.blind_token_mixer is not None:
-            for mixer_block in self.blind_token_mixer:
-                blind_query = cast(Any, mixer_block)(blind_query, rope=rope_q)
+            for i, mixer_block in enumerate(self.blind_token_mixer):
+                blind_query = cast(Any, mixer_block)(blind_query, rope=self._rotation(rope_q, len(self.blocks) + i))
         return torch.cat([visual_query, blind_query], dim=1)
 
     def _target_queries(self, tokenized_size: tuple[int, int], target_mask: Tensor) -> Tensor:
@@ -808,7 +848,7 @@ class CrossAttentionPredictor(nn.Module):
                     device=context.device,
                     dtype=query.dtype,
                 )
-            rope_q, rope_k = self.prepare_rope(
+            rope_q, rope_k = self._rotation_inputs(
                 tokenized_size,
                 context_mask,
                 target_mask,
@@ -998,11 +1038,33 @@ class CrossAttentionPredictor(nn.Module):
         target_mask: Tensor,
         rope_seed: int | None = None,
         context_length: int | None = None,
+        *,
+        layer: int = 0,
+    ) -> tuple[Tensor | None, Tensor | None]:
+        q, k = self._rotation_inputs(tokenized_size, context_mask, target_mask, rope_seed, context_length)
+        return self._rotation(q, layer), self._rotation(k, layer)
+
+    def _rotation_inputs(
+        self,
+        tokenized_size: tuple[int, int],
+        context_mask: Tensor | None,
+        target_mask: Tensor,
+        rope_seed: int | None = None,
+        context_length: int | None = None,
     ) -> tuple[Tensor | None, Tensor | None]:
         if self.rope is None:
             return None, None
 
         H, W = tokenized_size
+        if self.rope.variant == "compass":
+            coords = self.rope.coordinates(H, W, rope_seed).expand(target_mask.shape[0], -1, -1)
+            query = apply_mask(target_mask, coords)
+            context = None if context_mask is None else apply_mask(context_mask, coords)
+            if context is not None and context_length is not None:
+                if context_length < context.shape[1]:
+                    raise ValueError("context length cannot be smaller than the positioned context")
+                context = F.pad(context, (0, 0, 0, context_length - context.shape[1]))
+            return query, context
         rope = self.rope(H=H, W=W, rope_seed=rope_seed)
         sin, cos = rope
         B = target_mask.shape[0]
