@@ -48,3 +48,10 @@ It defines the trainer, ViT backbone and heads, JEPA behavior, and optimizer set
 
 CircleCI runs quality checks and the CPU test/type gates on Python 3.15.2. CUDA-marked tests should also be run
 locally before changes that affect model execution or device/dtype behavior.
+
+### Directional rotary embeddings
+
+Set the backbone's `rope_variant` to `spiral` for shared fixed rotations or `compass` for learned
+rotations per layer and head. Compass predictors own independent parameters sized to predictor depth.
+They use the same seeded coordinate transform as the student. Extra unpositioned context tokens
+receive identity rotations. The default remains `axial`.

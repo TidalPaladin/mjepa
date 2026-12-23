@@ -17,13 +17,13 @@ dependencies = [
     "torchvision==0.29.2",
     "einops==0.8.2",
     "ninja==1.13.2",
-    "pyyaml==6.0.3",
+    "pyyaml==6.0.5",
     "torchmetrics==1.9.0",
     "pandas==3.1.1",
     "pyarrow==26.0.1",
     "safetensors==0.8.0",
     "tqdm==4.70.1",
-    "vit @ git+https://github.com/TidalPaladin/vit.git@6285e96fdfd499429036cd4b90930966393a9049",
+    "vit @ git+https://github.com/TidalPaladin/vit.git@a2f059b17d08362f00576c17306aeb3bd0bebcf6",
     "wandb==0.31.0",
 ]
 readme = "README.md"
